@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -51,7 +52,14 @@ uint32_t crc32_requisicao(Requisicao req) {
     return calcular_crc32(&req, sizeof(Requisicao));
 }
 
-MemoriaMunicipio *abrir_memoria_municipio(const char *nome_shm, int criar) {
+static void montar_nome_shm(char *buf, size_t tam, int id_mun) {
+    snprintf(buf, tam, "/shm_sus_mun_%d", id_mun);
+}
+
+MemoriaMunicipio *abrir_shm_municipio(int id_mun, int criar) {
+    char nome_shm[64];
+    montar_nome_shm(nome_shm, sizeof(nome_shm), id_mun);
+
     int flags = criar ? (O_CREAT | O_RDWR) : O_RDWR;
     int fd = shm_open(nome_shm, flags, 0666);
     if (fd < 0) {
@@ -78,12 +86,14 @@ MemoriaMunicipio *abrir_memoria_municipio(const char *nome_shm, int criar) {
 
     if (criar) {
         sem_init(&mem->semaforo, 1, 1);
+        mem->id_municipio = id_mun;
         mem->id_estado = 9;
-        mem->id_municipio = 52087;
-        mem->tem_vacina = 1;
-        mem->tem_consulta = 1;
-        mem->usados_vacina = 0;
-        mem->usados_consulta = 0;
+        snprintf(mem->nome, sizeof(mem->nome), "Municipio%d", id_mun);
+        mem->tem_vacina = (id_mun % 2 == 0 || id_mun == 3 || id_mun == 5 || id_mun == 7);
+        mem->tem_consulta = (id_mun != 3 && id_mun != 4 && id_mun != 8);
+        mem->pessoas_atendidas = 0;
+        mem->vacinas_gastas = 0;
+        mem->consultas_gastas = 0;
         mem->desconto_prox_mes = 0;
         mem->pendentes = 0;
         mem->online = 1;
@@ -92,38 +102,46 @@ MemoriaMunicipio *abrir_memoria_municipio(const char *nome_shm, int criar) {
     return mem;
 }
 
-int atender_no_municipio(MemoriaMunicipio *mem, Requisicao req) {
-    int resultado = 0;
+int registrar_atendimento_shm(MemoriaMunicipio *mem, int tipo_evento, int eh_redirecionado) {
+    if (!mem) return 0;
+    int ok = 0;
 
-    sem_wait(&mem->semaforo); 
+    sem_wait(&mem->semaforo);
 
-    if (req.tipo_evento == 1) { /* 1 = Vacina */
-        if (mem->tem_vacina && mem->usados_vacina < LIMITE_SERVICO) {
-            mem->usados_vacina++;
-            resultado = 1;
+    if (tipo_evento == 1) { /* Aqui é Vacina */
+        if (mem->tem_vacina && mem->vacinas_gastas < LIMITE_SERVICO) {
+            mem->vacinas_gastas++;
+            mem->pessoas_atendidas++;
+            ok = 1;
         }
-    } else if (req.tipo_evento == 2) { /* 2 = Consulta */
-        if (mem->tem_consulta && mem->usados_consulta < LIMITE_SERVICO) {
-            mem->usados_consulta++;
-            resultado = 1;
+    } else if (tipo_evento == 2) { /* Aqui é Consulta */
+        if (mem->tem_consulta && mem->consultas_gastas < LIMITE_SERVICO) {
+            mem->consultas_gastas++;
+            mem->pessoas_atendidas++;
+            ok = 1;
         }
     }
 
-    if (!mem->online && resultado == 1) {
+    if (ok && eh_redirecionado) {
+        mem->desconto_prox_mes++;
         mem->pendentes++;
     }
 
-    sem_post(&mem->semaforo); 
-    return resultado;
+    sem_post(&mem->semaforo);
+    return ok;
 }
 
-void fechar_memoria_municipio(MemoriaMunicipio *mem, const char *nome_shm, int remover) {
+void fechar_shm_municipio(MemoriaMunicipio *mem, int id_mun, int remover) {
+    char nome_shm[64];
+    montar_nome_shm(nome_shm, sizeof(nome_shm), id_mun);
+
     if (mem != NULL) {
         if (remover) {
             sem_destroy(&mem->semaforo);
         }
         munmap(mem, sizeof(MemoriaMunicipio));
     }
+
     if (remover) {
         shm_unlink(nome_shm);
     }

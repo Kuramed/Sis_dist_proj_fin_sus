@@ -3,7 +3,6 @@
 #include "sus_comum.h"
 
 uint64_t processar_requisicao(Requisicao req, const char *nome_usuario) {
-    /* 1. Checa integridade com CRC32 */
     if (crc32_requisicao(req) != req.crc32) {
         printf("[ERRO] CRC32 invalido! Dados foram alterados.\n");
         return 0ULL;
