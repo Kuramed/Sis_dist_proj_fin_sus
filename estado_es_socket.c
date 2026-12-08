@@ -47,6 +47,43 @@ static const char *NOMES_ES[NUM_MUN] = {
     "Sao Mateus"
 };
 
+static int enviar_tudo(int sock, const char *buf, size_t len) {
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = send(sock, buf + total, len - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        total += (size_t)n;
+    }
+    return 0;
+}
+
+static ssize_t receber_linha(int sock, char *buf, size_t max_len) {
+    size_t total = 0;
+    if (max_len == 0) return -1;
+
+    while (total < max_len - 1) {
+        char c;
+        ssize_t n = recv(sock, &c, 1, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            break; /* peer fechou a conexao (EOF) */
+        }
+        buf[total++] = c;
+        if (c == '\n') {
+            break;
+        }
+    }
+    buf[total] = '\0';
+    return (ssize_t)total;
+}
+
 static void sigchld_handler(int sig) {
     (void)sig;
     int saved_errno = errno;
@@ -84,21 +121,21 @@ static void inicializar_grafo_es(int grafo[NUM_MUN][NUM_MUN]) {
         }
     }
 
-    adicionar_aresta(grafo, 1, 2, 8);    
-    adicionar_aresta(grafo, 1, 3, 22);   
-    adicionar_aresta(grafo, 1, 4, 14);   
-    adicionar_aresta(grafo, 2, 4, 16);  
-    adicionar_aresta(grafo, 2, 5, 48);   
-    adicionar_aresta(grafo, 3, 4, 20);   
-    adicionar_aresta(grafo, 3, 6, 58);   
-    adicionar_aresta(grafo, 4, 8, 115); 
-    adicionar_aresta(grafo, 4, 9, 132);  
-    adicionar_aresta(grafo, 5, 9, 95);  
-    adicionar_aresta(grafo, 6, 7, 72);  
-    adicionar_aresta(grafo, 6, 8, 92);   
-    adicionar_aresta(grafo, 7, 8, 85);  
+    adicionar_aresta(grafo, 1, 2, 8);
+    adicionar_aresta(grafo, 1, 3, 22);
+    adicionar_aresta(grafo, 1, 4, 14);
+    adicionar_aresta(grafo, 2, 4, 16);
+    adicionar_aresta(grafo, 2, 5, 48);
+    adicionar_aresta(grafo, 3, 4, 20);
+    adicionar_aresta(grafo, 3, 6, 58);
+    adicionar_aresta(grafo, 4, 8, 115);
+    adicionar_aresta(grafo, 4, 9, 132);
+    adicionar_aresta(grafo, 5, 9, 95);
+    adicionar_aresta(grafo, 6, 7, 72);
+    adicionar_aresta(grafo, 6, 8, 92);
+    adicionar_aresta(grafo, 7, 8, 85);
     adicionar_aresta(grafo, 7, 10, 112);
-    adicionar_aresta(grafo, 8, 10, 165); 
+    adicionar_aresta(grafo, 8, 10, 165);
 }
 
 static void inicializar_dados_shm(EstadoSHM *shm, int estado_id) {
@@ -116,6 +153,38 @@ static void inicializar_dados_shm(EstadoSHM *shm, int estado_id) {
         shm->municipios[i].pessoas = 0;
         shm->municipios[i].extras_intermunicipais = 0;
     }
+}
+
+static void imprimir_tabela_estado(const EstadoSHM *shm) {
+    printf("\n+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    printf("| ID | Municipio (ES)           | Vacinas   | Consultas | Extras | Situacao              |\n");
+    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+
+    for (int i = 0; i < NUM_MUN; i++) {
+        const MunicipioSHM *m = &shm->municipios[i];
+        char vac_str[16];
+        char con_str[16];
+        const char *status_str = "Disponivel";
+
+        snprintf(vac_str, sizeof(vac_str), "%d/%d", m->vacinas, m->vacinas_lim);
+        snprintf(con_str, sizeof(con_str), "%d/%d", m->consultas, m->consultas_lim);
+
+        int vac_esg = (m->vacinas >= m->vacinas_lim);
+        int con_esg = (m->consultas >= m->consultas_lim);
+        if (vac_esg && con_esg) {
+            status_str = "V e C Esgotados";
+        } else if (vac_esg) {
+            status_str = "Vacina Esgotada";
+        } else if (con_esg) {
+            status_str = "Consulta Esgotada";
+        }
+
+        printf("| %2d | %-24s | %-9s | %-9s | %6d | %-21s |\n",
+               m->id, m->nome, vac_str, con_str, m->extras_intermunicipais, status_str);
+    }
+
+    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    fflush(stdout);
 }
 
 static EstadoSHM *abrir_shm(int estado_id, int *fd_out, char *nome_out, size_t tam_nome) {
@@ -254,7 +323,8 @@ static void responder_esgotado_com_grafo(char *resp, size_t tam_resp, const Esta
     }
 }
 
-static void processar_comando(const char *linha, char *resp, size_t tam_resp, EstadoSHM *shm) {
+static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_resp,
+                                      EstadoSHM *shm, pid_t filho_pid) {
     char copia[512];
     snprintf(copia, sizeof(copia), "%s", linha);
     trim_newline(copia);
@@ -264,6 +334,9 @@ static void processar_comando(const char *linha, char *resp, size_t tam_resp, Es
         snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Comando vazio\n", estado_id);
         return;
     }
+
+    char cmd_orig[512];
+    snprintf(cmd_orig, sizeof(cmd_orig), "%s", copia);
 
     char *cmd = strtok(copia, "|");
     if (!cmd) {
@@ -276,56 +349,42 @@ static void processar_comando(const char *linha, char *resp, size_t tam_resp, Es
 
     if (strcmp(cmd, "STATUS") == 0) {
         montar_status(resp, tam_resp, shm);
-        sem_post(&shm->lock);
-        return;
-    }
-
-    if (strcmp(cmd, "RESET") == 0) {
+    } else if (strcmp(cmd, "RESET") == 0) {
         inicializar_dados_shm(shm, estado_id);
         snprintf(resp, tam_resp,
                  "OK|ESTADO=%d|UF=ES|MSG=Cotas, grafo e contadores dos 10 municipios do Espirito Santo reiniciados\n",
                  estado_id);
-        sem_post(&shm->lock);
-        return;
-    }
-
-    if (strcmp(cmd, "ESGOTAR") == 0) {
+    } else if (strcmp(cmd, "ESGOTAR") == 0) {
         char *p_mun = strtok(NULL, "|");
         char *p_tipo = strtok(NULL, "|");
         if (!p_mun || !p_tipo) {
             snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Uso: ESGOTAR|<1..10>|<VACINA|CONSULTA>\n", estado_id);
-            sem_post(&shm->lock);
-            return;
-        }
-        int mun = atoi(p_mun);
-        char tipo[32];
-        snprintf(tipo, sizeof(tipo), "%s", p_tipo);
-        to_upper(tipo);
-
-        if (mun < 1 || mun > NUM_MUN) {
-            snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Municipio invalido (use 1 a 10)\n", estado_id);
-            sem_post(&shm->lock);
-            return;
-        }
-        MunicipioSHM *alvo = &shm->municipios[mun - 1];
-        if (strcmp(tipo, "VACINA") == 0) {
-            alvo->vacinas = alvo->vacinas_lim;
-            snprintf(resp, tam_resp,
-                     "OK|ESTADO=%d|MUN=%d(%s)|TIPO=VACINA|VACINAS=%d/%d|MSG=Vacinas esgotadas em %s (%d)\n",
-                     estado_id, mun, alvo->nome, alvo->vacinas, alvo->vacinas_lim, alvo->nome, mun);
-        } else if (strcmp(tipo, "CONSULTA") == 0) {
-            alvo->consultas = alvo->consultas_lim;
-            snprintf(resp, tam_resp,
-                     "OK|ESTADO=%d|MUN=%d(%s)|TIPO=CONSULTA|CONSULTAS=%d/%d|MSG=Consultas esgotadas em %s (%d)\n",
-                     estado_id, mun, alvo->nome, alvo->consultas, alvo->consultas_lim, alvo->nome, mun);
         } else {
-            snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Tipo invalido (use VACINA ou CONSULTA)\n", estado_id);
-        }
-        sem_post(&shm->lock);
-        return;
-    }
+            int mun = atoi(p_mun);
+            char tipo[32];
+            snprintf(tipo, sizeof(tipo), "%s", p_tipo);
+            to_upper(tipo);
 
-    if (strcmp(cmd, "ATENDER") == 0) {
+            if (mun < 1 || mun > NUM_MUN) {
+                snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Municipio invalido (use 1 a 10)\n", estado_id);
+            } else {
+                MunicipioSHM *alvo = &shm->municipios[mun - 1];
+                if (strcmp(tipo, "VACINA") == 0) {
+                    alvo->vacinas = alvo->vacinas_lim;
+                    snprintf(resp, tam_resp,
+                             "OK|ESTADO=%d|MUN=%d(%s)|TIPO=VACINA|VACINAS=%d/%d|MSG=Vacinas esgotadas em %s (%d)\n",
+                             estado_id, mun, alvo->nome, alvo->vacinas, alvo->vacinas_lim, alvo->nome, mun);
+                } else if (strcmp(tipo, "CONSULTA") == 0) {
+                    alvo->consultas = alvo->consultas_lim;
+                    snprintf(resp, tam_resp,
+                             "OK|ESTADO=%d|MUN=%d(%s)|TIPO=CONSULTA|CONSULTAS=%d/%d|MSG=Consultas esgotadas em %s (%d)\n",
+                             estado_id, mun, alvo->nome, alvo->consultas, alvo->consultas_lim, alvo->nome, mun);
+                } else {
+                    snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Tipo invalido (use VACINA ou CONSULTA)\n", estado_id);
+                }
+            }
+        }
+    } else if (strcmp(cmd, "ATENDER") == 0) {
         char *p_mun = strtok(NULL, "|");
         char *p_tipo = strtok(NULL, "|");
         char *p_orig = strtok(NULL, "|");
@@ -333,89 +392,80 @@ static void processar_comando(const char *linha, char *resp, size_t tam_resp, Es
             snprintf(resp, tam_resp,
                      "ERRO|ESTADO=%d|MSG=Uso: ATENDER|<1..10>|<VACINA|CONSULTA>|<mun_origem_1..10>\n",
                      estado_id);
-            sem_post(&shm->lock);
-            return;
-        }
+        } else {
+            int mun = atoi(p_mun);
+            int origem = p_orig ? atoi(p_orig) : mun;
+            char tipo[32];
+            snprintf(tipo, sizeof(tipo), "%s", p_tipo);
+            to_upper(tipo);
 
-        int mun = atoi(p_mun);
-        int origem = p_orig ? atoi(p_orig) : mun;
-        char tipo[32];
-        snprintf(tipo, sizeof(tipo), "%s", p_tipo);
-        to_upper(tipo);
+            if (mun < 1 || mun > NUM_MUN || origem < 1 || origem > NUM_MUN) {
+                snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Municipio de destino ou origem invalido (use 1 a 10)\n", estado_id);
+            } else {
+                MunicipioSHM *alvo = &shm->municipios[mun - 1];
+                int vem_de_outro = (origem != mun) ? 1 : 0;
 
-        if (mun < 1 || mun > NUM_MUN) {
-            snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Municipio de destino invalido (use 1 a 10)\n", estado_id);
-            sem_post(&shm->lock);
-            return;
-        }
-
-        MunicipioSHM *alvo = &shm->municipios[mun - 1];
-        int vem_de_outro = (origem != mun) ? 1 : 0;
-
-        if (strcmp(tipo, "VACINA") == 0) {
-            int expandiu = 0;
-            if (alvo->vacinas >= alvo->vacinas_lim) {
-                if (vem_de_outro) {
-                    alvo->vacinas_lim += 1;
-                    alvo->extras_intermunicipais += 1;
-                    expandiu = 1;
+                if (strcmp(tipo, "VACINA") == 0) {
+                    int expandiu = 0;
+                    if (alvo->vacinas >= alvo->vacinas_lim) {
+                        if (vem_de_outro) {
+                            alvo->vacinas_lim += 1;
+                            alvo->extras_intermunicipais += 1;
+                            expandiu = 1;
+                        } else {
+                            responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "VACINA");
+                            goto logar_e_liberar;
+                        }
+                    }
+                    alvo->vacinas += 1;
+                    alvo->pessoas += 1;
+                    char extra[180] = "";
+                    if (expandiu) {
+                        snprintf(extra, sizeof(extra),
+                                 " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
+                                 alvo->vacinas_lim);
+                    }
+                    snprintf(resp, tam_resp,
+                             "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=VACINA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Vacina realizada em %s (%d)%s\n",
+                             estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
+                             alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
+                } else if (strcmp(tipo, "CONSULTA") == 0) {
+                    int expandiu = 0;
+                    if (alvo->consultas >= alvo->consultas_lim) {
+                        if (vem_de_outro) {
+                            alvo->consultas_lim += 1;
+                            alvo->extras_intermunicipais += 1;
+                            expandiu = 1;
+                        } else {
+                            responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "CONSULTA");
+                            goto logar_e_liberar;
+                        }
+                    }
+                    alvo->consultas += 1;
+                    alvo->pessoas += 1;
+                    char extra[180] = "";
+                    if (expandiu) {
+                        snprintf(extra, sizeof(extra),
+                                 " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
+                                 alvo->consultas_lim);
+                    }
+                    snprintf(resp, tam_resp,
+                             "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=CONSULTA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Consulta realizada em %s (%d)%s\n",
+                             estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
+                             alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
                 } else {
-                    responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "VACINA");
-                    sem_post(&shm->lock);
-                    return;
+                    snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Tipo invalido (use VACINA ou CONSULTA)\n", estado_id);
                 }
             }
-            alvo->vacinas += 1;
-            alvo->pessoas += 1;
-            char extra[180] = "";
-            if (expandiu) {
-                snprintf(extra, sizeof(extra),
-                         " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
-                         alvo->vacinas_lim);
-            }
-            snprintf(resp, tam_resp,
-                     "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=VACINA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Vacina realizada em %s (%d)%s\n",
-                     estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
-                     alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
-            sem_post(&shm->lock);
-            return;
         }
-
-        if (strcmp(tipo, "CONSULTA") == 0) {
-            int expandiu = 0;
-            if (alvo->consultas >= alvo->consultas_lim) {
-                if (vem_de_outro) {
-                    alvo->consultas_lim += 1;
-                    alvo->extras_intermunicipais += 1;
-                    expandiu = 1;
-                } else {
-                    responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "CONSULTA");
-                    sem_post(&shm->lock);
-                    return;
-                }
-            }
-            alvo->consultas += 1;
-            alvo->pessoas += 1;
-            char extra[180] = "";
-            if (expandiu) {
-                snprintf(extra, sizeof(extra),
-                         " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
-                         alvo->consultas_lim);
-            }
-            snprintf(resp, tam_resp,
-                     "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=CONSULTA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Consulta realizada em %s (%d)%s\n",
-                     estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
-                     alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
-            sem_post(&shm->lock);
-            return;
-        }
-
-        snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Tipo invalido (use VACINA ou CONSULTA)\n", estado_id);
-        sem_post(&shm->lock);
-        return;
+    } else {
+        snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Comando desconhecido (%s)\n", estado_id, cmd);
     }
 
-    snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Comando desconhecido (%s)\n", estado_id, cmd);
+logar_e_liberar:
+    printf("\n[ESTADO %d - ES | FILHO %d] CMD : %s\n", estado_id, filho_pid, cmd_orig);
+    printf("[ESTADO %d - ES | FILHO %d] RESP: %s", estado_id, filho_pid, resp);
+    imprimir_tabela_estado(shm);
     sem_post(&shm->lock);
 }
 
@@ -464,9 +514,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("[ESTADO %d - ES | PID %d] SHM %s ativa (10 municipios + grafo) | Porta %d...\n",
+    printf("[ESTADO %d - ES | PID %d] SHM %s ativa | Aguardando Federacao na porta %d...\n",
            estado_id, getpid(), shm_nome, porta);
-    fflush(stdout);
+    sem_wait(&shm->lock);
+    imprimir_tabela_estado(shm);
+    sem_post(&shm->lock);
 
     while (1) {
         int cli = accept(srv, NULL, NULL);
@@ -486,16 +538,11 @@ int main(int argc, char *argv[]) {
         if (pid == 0) {
             close(srv);
             char buf[512];
-            ssize_t n = recv(cli, buf, sizeof(buf) - 1, 0);
+            ssize_t n = receber_linha(cli, buf, sizeof(buf));
             if (n > 0) {
-                buf[n] = '\0';
                 char resp[2048];
-                processar_comando(buf, resp, sizeof(resp), shm);
-                printf("[ESTADO %d - ES | FILHO %d] Recebido: %s", estado_id, getpid(), buf);
-                if (buf[n - 1] != '\n') printf("\n");
-                printf("[ESTADO %d - ES | FILHO %d] Enviado : %s", estado_id, getpid(), resp);
-                fflush(stdout);
-                send(cli, resp, strlen(resp), 0);
+                processar_comando_e_logar(buf, resp, sizeof(resp), shm, getpid());
+                enviar_tudo(cli, resp, strlen(resp));
             }
             close(cli);
             _exit(0);

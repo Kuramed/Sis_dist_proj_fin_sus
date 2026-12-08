@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
 
@@ -25,6 +26,43 @@ static const char *NOMES_ES[NUM_MUN] = {
     "Cachoeiro de Itapemirim",
     "Sao Mateus"
 };
+
+static int enviar_tudo(int sock, const char *buf, size_t len) {
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = send(sock, buf + total, len - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        total += (size_t)n;
+    }
+    return 0;
+}
+
+static ssize_t receber_linha(int sock, char *buf, size_t max_len) {
+    size_t total = 0;
+    if (max_len == 0) return -1;
+
+    while (total < max_len - 1) {
+        char c;
+        ssize_t n = recv(sock, &c, 1, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        buf[total++] = c;
+        if (c == '\n') {
+            break;
+        }
+    }
+    buf[total] = '\0';
+    return (ssize_t)total;
+}
 
 static void enviar_unica_requisicao(const char *ip, int porta, int idx, const Requisicao *req) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -51,12 +89,15 @@ static void enviar_unica_requisicao(const char *ip, int porta, int idx, const Re
 
     char envio[256];
     snprintf(envio, sizeof(envio), "%s\n", req->comando);
-    send(sock, envio, strlen(envio), 0);
+    if (enviar_tudo(sock, envio, strlen(envio)) < 0) {
+        perror("send");
+        close(sock);
+        return;
+    }
 
     char resp[2048];
-    ssize_t n = recv(sock, resp, sizeof(resp) - 1, 0);
+    ssize_t n = receber_linha(sock, resp, sizeof(resp));
     if (n > 0) {
-        resp[n] = '\0';
         size_t len = strlen(resp);
         while (len > 0 && (resp[len - 1] == '\n' || resp[len - 1] == '\r')) {
             resp[--len] = '\0';
