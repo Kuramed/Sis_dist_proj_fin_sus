@@ -73,7 +73,7 @@ static ssize_t receber_linha(int sock, char *buf, size_t max_len) {
             return -1;
         }
         if (n == 0) {
-            break; /* peer fechou a conexao (EOF) */
+            break;
         }
         buf[total++] = c;
         if (c == '\n') {

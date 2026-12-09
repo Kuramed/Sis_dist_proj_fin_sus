@@ -73,17 +73,14 @@ static void rodar_roteiro_auto(const char *ip, int porta) {
     enviar_comando(ip, porta, "ATENDER|1|VACINA|1");
     enviar_comando(ip, porta, "ATENDER|2|CONSULTA|4");
 
-    /* Leva municipio 3 a 50/50 de vacinas e testa incrementos dinamicos (51, 52...) */
     for (int i = 0; i < 50; i++) {
         enviar_comando(ip, porta, "ATENDER|3|VACINA|3");
     }
     enviar_comando(ip, porta, "ATENDER|3|VACINA|1");
     enviar_comando(ip, porta, "ATENDER|3|VACINA|2");
 
-    /* Paciente do proprio municipio 3 apos esgotar -> resposta direta */
     enviar_comando(ip, porta, "ATENDER|3|VACINA|3");
 
-    /* Forca esgotamento de CONSULTA no municipio 1 e testa resposta direta */
     enviar_comando(ip, porta, "ESGOTAR|1|CONSULTA");
     enviar_comando(ip, porta, "ATENDER|1|CONSULTA|1");
 
