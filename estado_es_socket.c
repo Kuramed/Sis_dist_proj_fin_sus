@@ -51,7 +51,6 @@ static const char *NOMES_ES[NUM_MUN] = {
     "Sao Mateus"
 };
 
-/* Hash deterministico de 43 bits a partir do CPF (32 bits), sem necessidade de cadastro */
 static uint64_t hash_paciente_43bits(uint32_t cpf) {
     uint64_t x = (uint64_t)cpf * 11400714819323198485ULL;
     x ^= (x >> 33);
@@ -60,7 +59,6 @@ static uint64_t hash_paciente_43bits(uint32_t cpf) {
     return x & ((1ULL << 43) - 1ULL);
 }
 
-/* Empacota o identificador de 64 bits: [43 bits ID | 5 bits Estado | 16 bits Municipio] */
 static uint64_t montar_id64(uint64_t id43, uint32_t estado5, uint32_t mun16) {
     uint64_t p_id = (id43 & ((1ULL << 43) - 1ULL)) << 21;
     uint64_t p_est = ((uint64_t)(estado5 & 0x1FU)) << 16;
@@ -68,7 +66,6 @@ static uint64_t montar_id64(uint64_t id43, uint32_t estado5, uint32_t mun16) {
     return p_id | p_est | p_mun;
 }
 
-/* Deriva municipio de origem (1..10) a partir do digito que vem antes do ultimo do CPF */
 static int origem_pelo_penultimo_digito(uint32_t cpf) {
     return (int)(((cpf / 10U) % 10U) + 1U);
 }
@@ -114,14 +111,40 @@ static void sigchld_handler(int sig) {
     errno = saved_errno;
 }
 
-static void trim_newline(char *s) {
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) {
-        s[--n] = '\0';
+static void normalizar_linha_entrada(char *s) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] == ';' || s[i] == ',') {
+            s[i] = '|';
+        }
+    }
+
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                       s[len - 1] == ' '  || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+
+    size_t inicio = 0;
+    while (s[inicio] == ' ' || s[inicio] == '\t') {
+        inicio++;
+    }
+    if (inicio > 0) {
+        memmove(s, s + inicio, strlen(s + inicio) + 1);
     }
 }
 
+static char *limpar_token(char *tok) {
+    if (!tok) return NULL;
+    while (*tok == ' ' || *tok == '\t') tok++;
+    size_t len = strlen(tok);
+    while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t')) {
+        tok[--len] = '\0';
+    }
+    return tok;
+}
+
 static void to_upper(char *s) {
+    if (!s) return;
     for (; *s; ++s) {
         *s = (char)toupper((unsigned char)*s);
     }
@@ -143,21 +166,21 @@ static void inicializar_grafo_es(int grafo[NUM_MUN][NUM_MUN]) {
         }
     }
 
-    adicionar_aresta(grafo, 1, 2, 8);    /* Vitoria <-> Vila Velha */
-    adicionar_aresta(grafo, 1, 3, 22);   /* Vitoria <-> Serra */
-    adicionar_aresta(grafo, 1, 4, 14);   /* Vitoria <-> Cariacica */
-    adicionar_aresta(grafo, 2, 4, 16);   /* Vila Velha <-> Cariacica */
-    adicionar_aresta(grafo, 2, 5, 48);   /* Vila Velha <-> Guarapari */
-    adicionar_aresta(grafo, 3, 4, 20);   /* Serra <-> Cariacica */
-    adicionar_aresta(grafo, 3, 6, 58);   /* Serra <-> Aracruz */
-    adicionar_aresta(grafo, 4, 8, 115);  /* Cariacica <-> Colatina */
-    adicionar_aresta(grafo, 4, 9, 132);  /* Cariacica <-> Cachoeiro de Itapemirim */
-    adicionar_aresta(grafo, 5, 9, 95);   /* Guarapari <-> Cachoeiro de Itapemirim */
-    adicionar_aresta(grafo, 6, 7, 72);   /* Aracruz <-> Linhares */
-    adicionar_aresta(grafo, 6, 8, 92);   /* Aracruz <-> Colatina */
-    adicionar_aresta(grafo, 7, 8, 85);   /* Linhares <-> Colatina */
-    adicionar_aresta(grafo, 7, 10, 112); /* Linhares <-> Sao Mateus */
-    adicionar_aresta(grafo, 8, 10, 165); /* Colatina <-> Sao Mateus */
+    adicionar_aresta(grafo, 1, 2, 8);   
+    adicionar_aresta(grafo, 1, 3, 22);   
+    adicionar_aresta(grafo, 1, 4, 14);   
+    adicionar_aresta(grafo, 2, 4, 16);  
+    adicionar_aresta(grafo, 2, 5, 48);  
+    adicionar_aresta(grafo, 3, 4, 20);   
+    adicionar_aresta(grafo, 3, 6, 58);  
+    adicionar_aresta(grafo, 4, 8, 115);  
+    adicionar_aresta(grafo, 4, 9, 132);  
+    adicionar_aresta(grafo, 5, 9, 95);   
+    adicionar_aresta(grafo, 6, 7, 72);   
+    adicionar_aresta(grafo, 6, 8, 92);  
+    adicionar_aresta(grafo, 7, 8, 85);  
+    adicionar_aresta(grafo, 7, 10, 112); 
+    adicionar_aresta(grafo, 8, 10, 165); 
 }
 
 static void inicializar_dados_shm(EstadoSHM *shm, int estado_id) {
@@ -197,9 +220,9 @@ static void aplicar_virada_mes(EstadoSHM *shm) {
 }
 
 static void imprimir_tabela_estado(const EstadoSHM *shm) {
-    printf("\n+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
-    printf("| ID | Municipio (ES)           | Vacinas   | Consultas | Extras | Situacao              |\n");
-    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    printf("\n+----+--------------------------+-----------+-----------+-----------------------+\n");
+    printf("| ID | Municipio (ES)           | Vacinas   | Consultas | Situacao              |\n");
+    printf("+----+--------------------------+-----------+-----------+-----------------------+\n");
 
     for (int i = 0; i < NUM_MUN; i++) {
         const MunicipioSHM *m = &shm->municipios[i];
@@ -220,11 +243,11 @@ static void imprimir_tabela_estado(const EstadoSHM *shm) {
             status_str = "Consulta Esgotada";
         }
 
-        printf("| %2d | %-24s | %-9s | %-9s | %6d | %-21s |\n",
-               m->id, m->nome, vac_str, con_str, m->extras_intermunicipais, status_str);
+        printf("| %2d | %-24s | %-9s | %-9s | %-21s |\n",
+               m->id, m->nome, vac_str, con_str, status_str);
     }
 
-    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    printf("+----+--------------------------+-----------+-----------+-----------------------+\n");
     fflush(stdout);
 }
 
@@ -368,7 +391,7 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
                                       EstadoSHM *shm, pid_t filho_pid) {
     char copia[512];
     snprintf(copia, sizeof(copia), "%s", linha);
-    trim_newline(copia);
+    normalizar_linha_entrada(copia);
 
     int estado_id = shm->estado_id;
     if (copia[0] == '\0') {
@@ -379,8 +402,8 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
     char cmd_orig[512];
     snprintf(cmd_orig, sizeof(cmd_orig), "%s", copia);
 
-    char *cmd = strtok(copia, "|");
-    if (!cmd) {
+    char *cmd = limpar_token(strtok(copia, "|"));
+    if (!cmd || cmd[0] == '\0') {
         snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Comando invalido\n", estado_id);
         return;
     }
@@ -401,9 +424,9 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
                  "OK|ESTADO=%d|UF=ES|MSG=Virada de mes aplicada: debitos intermunicipais descontados das cotas de origem\n",
                  estado_id);
     } else if (strcmp(cmd, "ESGOTAR") == 0) {
-        char *p_mun = strtok(NULL, "|");
-        char *p_tipo = strtok(NULL, "|");
-        if (!p_mun || !p_tipo) {
+        char *p_mun = limpar_token(strtok(NULL, "|"));
+        char *p_tipo = limpar_token(strtok(NULL, "|"));
+        if (!p_mun || !p_tipo || p_mun[0] == '\0' || p_tipo[0] == '\0') {
             snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Uso: ESGOTAR|<1..10>|<VACINA|CONSULTA>\n", estado_id);
         } else {
             int mun = atoi(p_mun);
@@ -431,22 +454,28 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
             }
         }
     } else if (strcmp(cmd, "ATENDER") == 0) {
-        /* Formato: ATENDER|<destino_1..10>|<VACINA|CONSULTA>|<origem_1..10_ou_AUTO>|<cpf_32bits> */
-        char *p_mun = strtok(NULL, "|");
-        char *p_tipo = strtok(NULL, "|");
-        char *p_orig = strtok(NULL, "|");
-        char *p_cpf = strtok(NULL, "|");
+        char *p_mun = limpar_token(strtok(NULL, "|"));
+        char *p_tipo = limpar_token(strtok(NULL, "|"));
+        char *p_orig = limpar_token(strtok(NULL, "|"));
+        char *p_cpf = limpar_token(strtok(NULL, "|"));
 
-        if (!p_mun || !p_tipo) {
+        if (!p_mun || !p_tipo || p_mun[0] == '\0' || p_tipo[0] == '\0') {
             snprintf(resp, tam_resp,
                      "ERRO|ESTADO=%d|MSG=Uso: ATENDER|<1..10>|<VACINA|CONSULTA>|<origem_ou_AUTO>|<cpf>\n",
                      estado_id);
         } else {
             int mun = atoi(p_mun);
-            uint32_t cpf = p_cpf ? (uint32_t)strtoul(p_cpf, NULL, 10) : 123456789U;
+            uint32_t cpf = (p_cpf && p_cpf[0] != '\0') ? (uint32_t)strtoul(p_cpf, NULL, 10) : 123456789U;
             int origem;
-            if (p_orig && strcmp(p_orig, "AUTO") != 0 && strcmp(p_orig, "auto") != 0 && p_orig[0] != '\0') {
-                origem = atoi(p_orig);
+            if (p_orig && p_orig[0] != '\0') {
+                char orig_upper[32];
+                snprintf(orig_upper, sizeof(orig_upper), "%s", p_orig);
+                to_upper(orig_upper);
+                if (strcmp(orig_upper, "AUTO") == 0) {
+                    origem = origem_pelo_penultimo_digito(cpf);
+                } else {
+                    origem = atoi(p_orig);
+                }
             } else {
                 origem = origem_pelo_penultimo_digito(cpf);
             }

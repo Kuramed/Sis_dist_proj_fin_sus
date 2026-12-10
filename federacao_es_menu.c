@@ -224,7 +224,7 @@ int main(int argc, char *argv[]) {
 
     while (1) {
         printf("\n--- MENU FEDERACAO - ESPIRITO SANTO (%s:%d) ---\n", ip, porta);
-        printf("Requisicoes na fila: %d (capacidade alocada: %d)\n", fila.qtd, fila.cap);
+        printf("Requisicoes na fila: %d\n", fila.qtd);
         printf("1. Adicionar atendimento manual ao vetor\n");
         printf("2. Adicionar esgotamento de servico ao vetor\n");
         printf("3. Gerar lote distribuido nos 10 municipios do ES\n");
