@@ -1,8 +1,10 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
-#include <unistd.h>
+#include <ctype.h>
 #include <errno.h>
+#include <unistd.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
 
@@ -10,9 +12,9 @@
 #define NUM_MUN 10
 
 typedef struct {
-    char comando[128];
-    char descricao[180];
-} Requisicao;
+    char cmd[128];
+    char descricao[160];
+} ItemRequisicao;
 
 static const char *NOMES_ES[NUM_MUN] = {
     "Vitoria",
@@ -52,19 +54,40 @@ static ssize_t receber_linha(int sock, char *buf, size_t max_len) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) {
-            break;
-        }
+        if (n == 0) break;
         buf[total++] = c;
-        if (c == '\n') {
-            break;
-        }
+        if (c == '\n') break;
     }
     buf[total] = '\0';
     return (ssize_t)total;
 }
 
-static void enviar_unica_requisicao(const char *ip, int porta, int idx, const Requisicao *req) {
+static void limpar_stdin(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) {
+    }
+}
+
+static void mostrar_municipios(void) {
+    printf("\n--- MUNICIPIOS DO ESPIRITO SANTO (ES) ---\n");
+    for (int i = 0; i < NUM_MUN; i++) {
+        printf("  %2d - %s\n", i + 1, NOMES_ES[i]);
+    }
+    printf("-----------------------------------------\n");
+}
+
+static int adicionar_requisicao(ItemRequisicao *vetor, int *qtd, const char *cmd, const char *desc) {
+    if (*qtd >= MAX_REQS) {
+        printf("[AVISO] Vetor de requisicoes cheio (%d/%d).\n", *qtd, MAX_REQS);
+        return 0;
+    }
+    snprintf(vetor[*qtd].cmd, sizeof(vetor[*qtd].cmd), "%s", cmd);
+    snprintf(vetor[*qtd].descricao, sizeof(vetor[*qtd].descricao), "%s", desc);
+    (*qtd)++;
+    return 1;
+}
+
+static void executar_requisicao_unica(const char *ip, int porta, const ItemRequisicao *item, int indice) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         perror("socket");
@@ -82,52 +105,45 @@ static void enviar_unica_requisicao(const char *ip, int porta, int idx, const Re
     }
 
     if (connect(sock, (struct sockaddr *)&srv, sizeof(srv)) < 0) {
-        perror("connect");
+        printf("[FILHO PID %d | REQ #%02d] Erro ao conectar em %s:%d (%s)\n",
+               getpid(), indice + 1, ip, porta, strerror(errno));
         close(sock);
         return;
     }
 
     char envio[256];
-    snprintf(envio, sizeof(envio), "%s\n", req->comando);
+    snprintf(envio, sizeof(envio), "%s\n", item->cmd);
     if (enviar_tudo(sock, envio, strlen(envio)) < 0) {
         perror("send");
         close(sock);
         return;
     }
 
-    char resp[2048];
+    char resp[2560];
     ssize_t n = receber_linha(sock, resp, sizeof(resp));
+    char log_buf[3200];
     if (n > 0) {
-        size_t len = strlen(resp);
-        while (len > 0 && (resp[len - 1] == '\n' || resp[len - 1] == '\r')) {
-            resp[--len] = '\0';
-        }
-        printf("[FILHO PID %d | REQ #%02d] (%s)\n  -> ENVIO: %s\n  -> RESP : %s\n",
-               getpid(), idx + 1, req->descricao, req->comando, resp);
+        snprintf(log_buf, sizeof(log_buf),
+                 "[FILHO PID %d | REQ #%02d] (%s)\n  -> ENVIO: %s\n  -> RESP : %s",
+                 getpid(), indice + 1, item->descricao, item->cmd, resp);
     } else {
-        printf("[FILHO PID %d | REQ #%02d] Sem resposta do Estado\n", getpid(), idx + 1);
+        snprintf(log_buf, sizeof(log_buf),
+                 "[FILHO PID %d | REQ #%02d] Sem resposta do servidor.\n",
+                 getpid(), indice + 1);
     }
+    printf("%s", log_buf);
     fflush(stdout);
+
     close(sock);
 }
 
-static void adicionar_req(Requisicao vetor[], int *qtd, const char *cmd, const char *desc) {
-    if (*qtd >= MAX_REQS) {
-        printf("Vetor cheio (maximo %d requisicoes).\n", MAX_REQS);
-        return;
-    }
-    snprintf(vetor[*qtd].comando, sizeof(vetor[*qtd].comando), "%s", cmd);
-    snprintf(vetor[*qtd].descricao, sizeof(vetor[*qtd].descricao), "%s", desc);
-    (*qtd)++;
-}
-
-static void disparar_vetor_com_fork(const char *ip, int porta, Requisicao vetor[], int *qtd) {
+static void disparar_vetor_com_fork(const char *ip, int porta, ItemRequisicao *vetor, int *qtd) {
     if (*qtd == 0) {
-        printf("O vetor de requisicoes esta vazio.\n");
+        printf("[AVISO] O vetor de requisicoes esta vazio. Adicione itens primeiro.\n");
         return;
     }
 
-    printf("\n=== Disparando %d requisicoes do vetor via fork() para %s:%d ===\n", *qtd, ip, porta);
+    printf("\n=== DISPARANDO %d REQUISICOES VIA fork() PARA %s:%d ===\n", *qtd, ip, porta);
     fflush(stdout);
 
     for (int i = 0; i < *qtd; i++) {
@@ -137,7 +153,7 @@ static void disparar_vetor_com_fork(const char *ip, int porta, Requisicao vetor[
             continue;
         }
         if (pid == 0) {
-            enviar_unica_requisicao(ip, porta, i, &vetor[i]);
+            executar_requisicao_unica(ip, porta, &vetor[i], i);
             _exit(0);
         }
     }
@@ -145,154 +161,136 @@ static void disparar_vetor_com_fork(const char *ip, int porta, Requisicao vetor[
     while (wait(NULL) > 0) {
     }
 
-    printf("=== Todas as %d requisicoes foram processadas pelos filhos ===\n\n", *qtd);
+    printf("=== LOTE CONCLUIDO (%d PROCESSOS FILHOS FINALIZADOS) ===\n", *qtd);
     *qtd = 0;
-}
-
-static int ler_inteiro(const char *prompt) {
-    char buf[64];
-    printf("%s", prompt);
-    fflush(stdout);
-    if (!fgets(buf, sizeof(buf), stdin)) return -1;
-    return atoi(buf);
-}
-
-static void listar_municipios_es(void) {
-    printf("\nMunicipios do Espirito Santo (1..10):\n");
-    for (int i = 0; i < NUM_MUN; i++) {
-        printf("  %2d - %s\n", i + 1, NOMES_ES[i]);
-    }
 }
 
 int main(int argc, char *argv[]) {
     const char *ip = (argc > 1) ? argv[1] : "127.0.0.1";
     int porta = (argc > 2) ? atoi(argv[2]) : 9000;
 
-    Requisicao vetor[MAX_REQS];
+    ItemRequisicao vetor[MAX_REQS];
     int qtd = 0;
+    int opcao = 0;
 
     while (1) {
         printf("\n--- MENU FEDERACAO - ESPIRITO SANTO (%s:%d) ---\n", ip, porta);
         printf("Requisicoes no vetor: %d/%d\n", qtd, MAX_REQS);
-        printf("1. Adicionar atendimento manual ao vetor (destino, servico, origem)\n");
+        printf("1. Adicionar atendimento manual ao vetor (destino, servico, origem, CPF)\n");
         printf("2. Adicionar esgotamento de servico ao vetor (ESGOTAR)\n");
         printf("3. Gerar lote distribuido nos 10 municipios do ES\n");
-        printf("4. Gerar teste de esgotamento (grafo + proximo) e incremento dinamico\n");
+        printf("4. Gerar teste de balanceamento (incremento Y, decremento X, esgotado)\n");
         printf("5. Listar vetor de requisicoes atual\n");
         printf("6. Disparar vetor de requisicoes usando fork()\n");
         printf("7. Consultar STATUS dos 10 municipios do ES\n");
-        printf("8. Resetar Estado (RESET) e limpar vetor\n");
-        printf("9. Ver tabela de municipios (1..10)\n");
-        printf("0. Sair\n");
+        printf("8. Aplicar VIRADA_MES (descontar debitos intermunicipais em X)\n");
+        printf("9. Resetar Estado (RESET) e limpar vetor\n");
+        printf("10. Ver tabela de municipios (1..10)\n");
+        printf("11. Sair\n");
+        printf("Escolha uma opcao: ");
 
-        int op = ler_inteiro("Escolha uma opcao: ");
-        if (op == 0) break;
+        if (scanf("%d", &opcao) != 1) {
+            limpar_stdin();
+            printf("[ERRO] Entrada invalida.\n");
+            continue;
+        }
+        limpar_stdin();
 
-        if (op == 1) {
-            listar_municipios_es();
-            int dest = ler_inteiro("Municipio de destino (1 a 10): ");
-            int srv_op = ler_inteiro("Servico (1 = VACINA, 2 = CONSULTA): ");
-            int orig = ler_inteiro("Municipio de origem do paciente (1 a 10): ");
+        if (opcao == 1) {
+            int dest, orig, tipo_op;
+            unsigned int cpf;
+            mostrar_municipios();
+            printf("Municipio de DESTINO Y (1..10): ");
+            if (scanf("%d", &dest) != 1) { limpar_stdin(); continue; }
+            printf("Servico (1 = VACINA, 2 = CONSULTA): ");
+            if (scanf("%d", &tipo_op) != 1) { limpar_stdin(); continue; }
+            printf("Municipio de ORIGEM X do paciente (1..10): ");
+            if (scanf("%d", &orig) != 1) { limpar_stdin(); continue; }
+            printf("CPF do paciente (numerico, ate 32 bits, ex: 123456789): ");
+            if (scanf("%u", &cpf) != 1) { limpar_stdin(); continue; }
+            limpar_stdin();
 
-            if (dest < 1 || dest > NUM_MUN || orig < 1 || orig > NUM_MUN || (srv_op != 1 && srv_op != 2)) {
-                printf("Valores invalidos.\n");
+            if (dest < 1 || dest > NUM_MUN || orig < 1 || orig > NUM_MUN || (tipo_op != 1 && tipo_op != 2)) {
+                printf("[ERRO] Valores invalidos.\n");
                 continue;
             }
-            const char *tipo = (srv_op == 1) ? "VACINA" : "CONSULTA";
-            char cmd[128], desc[180];
-            snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d", dest, tipo, orig);
-            snprintf(desc, sizeof(desc), "%s em %s (%d) <- Origem %s (%d)",
-                     tipo, NOMES_ES[dest - 1], dest, NOMES_ES[orig - 1], orig);
-            adicionar_req(vetor, &qtd, cmd, desc);
-            printf("Adicionado ao vetor: %s\n", cmd);
 
-        } else if (op == 2) {
-            listar_municipios_es();
-            int dest = ler_inteiro("Municipio para esgotar (1 a 10): ");
-            int srv_op = ler_inteiro("Servico (1 = VACINA, 2 = CONSULTA): ");
-            if (dest < 1 || dest > NUM_MUN || (srv_op != 1 && srv_op != 2)) {
-                printf("Valores invalidos.\n");
+            const char *servico = (tipo_op == 1) ? "VACINA" : "CONSULTA";
+            char cmd[128], desc[160];
+            snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d|%u", dest, servico, orig, cpf);
+            snprintf(desc, sizeof(desc), "%s em %s (%d) | Origem %s (%d) | CPF %u",
+                     servico, NOMES_ES[dest - 1], dest, NOMES_ES[orig - 1], orig, cpf);
+            if (adicionar_requisicao(vetor, &qtd, cmd, desc)) {
+                printf("[OK] Adicionado: %s\n", desc);
+            }
+        } else if (opcao == 2) {
+            int mun, tipo_op;
+            mostrar_municipios();
+            printf("Municipio para ESGOTAR (1..10): ");
+            if (scanf("%d", &mun) != 1) { limpar_stdin(); continue; }
+            printf("Servico (1 = VACINA, 2 = CONSULTA): ");
+            if (scanf("%d", &tipo_op) != 1) { limpar_stdin(); continue; }
+            limpar_stdin();
+
+            if (mun < 1 || mun > NUM_MUN || (tipo_op != 1 && tipo_op != 2)) {
+                printf("[ERRO] Valores invalidos.\n");
                 continue;
             }
-            const char *tipo = (srv_op == 1) ? "VACINA" : "CONSULTA";
-            char cmd[128], desc[180];
-            snprintf(cmd, sizeof(cmd), "ESGOTAR|%d|%s", dest, tipo);
-            snprintf(desc, sizeof(desc), "Esgotar %s em %s (%d)", tipo, NOMES_ES[dest - 1], dest);
-            adicionar_req(vetor, &qtd, cmd, desc);
-            printf("Adicionado ao vetor: %s\n", cmd);
 
-        } else if (op == 3) {
-            int total = ler_inteiro("Quantas requisicoes gerar distribuidas entre os 10 municipios? ");
-            if (total <= 0) continue;
-            for (int i = 0; i < total && qtd < MAX_REQS; i++) {
-                int dest = (i % NUM_MUN) + 1;
-                int orig = (i % 2 == 0) ? dest : (((dest + 1) % NUM_MUN) + 1);
-                const char *tipo = ((i / NUM_MUN) % 2 == 0) ? "VACINA" : "CONSULTA";
-                char cmd[128], desc[180];
-                snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d", dest, tipo, orig);
-                snprintf(desc, sizeof(desc), "%s em %s (%d) <- Origem %s (%d)",
-                         tipo, NOMES_ES[dest - 1], dest, NOMES_ES[orig - 1], orig);
-                adicionar_req(vetor, &qtd, cmd, desc);
+            const char *servico = (tipo_op == 1) ? "VACINA" : "CONSULTA";
+            char cmd[128], desc[160];
+            snprintf(cmd, sizeof(cmd), "ESGOTAR|%d|%s", mun, servico);
+            snprintf(desc, sizeof(desc), "Esgotar %s em %s (%d)", servico, NOMES_ES[mun - 1], mun);
+            if (adicionar_requisicao(vetor, &qtd, cmd, desc)) {
+                printf("[OK] Adicionado: %s\n", desc);
             }
-            printf("Lote adicionado! Total no vetor: %d\n", qtd);
-
-        } else if (op == 4) {
-            listar_municipios_es();
-            int dest = ler_inteiro("Municipio alvo (1 a 10): ");
-            int srv_op = ler_inteiro("Servico (1 = VACINA, 2 = CONSULTA): ");
-            int extras = ler_inteiro("Quantos pacientes de OUTRO municipio apos esgotar? ");
-            if (dest < 1 || dest > NUM_MUN || (srv_op != 1 && srv_op != 2) || extras < 0) {
-                printf("Valores invalidos.\n");
-                continue;
+        } else if (opcao == 3) {
+            for (int i = 1; i <= NUM_MUN; i++) {
+                char cmd[128], desc[160];
+                const char *serv = (i % 2 == 1) ? "VACINA" : "CONSULTA";
+                int orig = (i == NUM_MUN) ? 1 : (i + 1);
+                unsigned int cpf = 100000000U + (unsigned int)i;
+                snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d|%u", i, serv, orig, cpf);
+                snprintf(desc, sizeof(desc), "Lote %s em %s (%d) | Origem %s (%d)",
+                         serv, NOMES_ES[i - 1], i, NOMES_ES[orig - 1], orig);
+                adicionar_requisicao(vetor, &qtd, cmd, desc);
             }
-            const char *tipo = (srv_op == 1) ? "VACINA" : "CONSULTA";
-            int outro_mun = (dest % NUM_MUN) + 1;
-            char cmd[128], desc[180];
-
-            snprintf(cmd, sizeof(cmd), "ESGOTAR|%d|%s", dest, tipo);
-            snprintf(desc, sizeof(desc), "Esgotar %s em %s (%d)", tipo, NOMES_ES[dest - 1], dest);
-            adicionar_req(vetor, &qtd, cmd, desc);
-
-            snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d", dest, tipo, dest);
-            snprintf(desc, sizeof(desc), "Tentativa local esgotada em %s (%d) -> consulta grafo",
-                     NOMES_ES[dest - 1], dest);
-            adicionar_req(vetor, &qtd, cmd, desc);
-
-            for (int k = 0; k < extras; k++) {
-                snprintf(cmd, sizeof(cmd), "ATENDER|%d|%s|%d", dest, tipo, outro_mun);
-                snprintf(desc, sizeof(desc), "Intermunicipal #%d em %s (%d) <- %s (%d)",
-                         k + 1, NOMES_ES[dest - 1], dest, NOMES_ES[outro_mun - 1], outro_mun);
-                adicionar_req(vetor, &qtd, cmd, desc);
-            }
-            printf("Cenario montado no vetor (%d requisicoes no total).\n", qtd);
-
-        } else if (op == 5) {
+            printf("[OK] 10 requisicoes adicionadas ao vetor.\n");
+        } else if (opcao == 4) {
+            adicionar_requisicao(vetor, &qtd, "ESGOTAR|4|VACINA", "Esgotar VACINA em Cariacica (4)");
+            adicionar_requisicao(vetor, &qtd, "ATENDER|4|VACINA|5|222333444", "Paciente de Guarapari (5) em Cariacica (4) #1");
+            adicionar_requisicao(vetor, &qtd, "ATENDER|4|VACINA|5|222333445", "Paciente de Guarapari (5) em Cariacica (4) #2");
+            adicionar_requisicao(vetor, &qtd, "ATENDER|4|VACINA|5|222333446", "Paciente de Guarapari (5) em Cariacica (4) #3");
+            adicionar_requisicao(vetor, &qtd, "ATENDER|4|VACINA|4|555666777", "Paciente local de Cariacica (4) com servico esgotado");
+            printf("[OK] Cenario de balanceamento (incremento Y / decremento X / esgotado) adicionado ao vetor.\n");
+        } else if (opcao == 5) {
             if (qtd == 0) {
-                printf("Vetor vazio.\n");
+                printf("[INFO] Vetor vazio.\n");
             } else {
-                printf("\n--- Vetor de Requisicoes (%d itens) ---\n", qtd);
+                printf("\n--- VETOR DE REQUISICOES (%d itens) ---\n", qtd);
                 for (int i = 0; i < qtd; i++) {
-                    printf("  [%02d] %-26s | %s\n", i + 1, vetor[i].comando, vetor[i].descricao);
+                    printf("  #%02d | %-26s | %s\n", i + 1, vetor[i].cmd, vetor[i].descricao);
                 }
             }
-
-        } else if (op == 6) {
+        } else if (opcao == 6) {
             disparar_vetor_com_fork(ip, porta, vetor, &qtd);
-
-        } else if (op == 7) {
-            Requisicao r = {"STATUS", "Consulta de status dos 10 municipios do ES"};
-            enviar_unica_requisicao(ip, porta, 0, &r);
-
-        } else if (op == 8) {
+        } else if (opcao == 7) {
+            ItemRequisicao st = { "STATUS", "Consulta de status dos 10 municipios do ES" };
+            executar_requisicao_unica(ip, porta, &st, 0);
+        } else if (opcao == 8) {
+            ItemRequisicao vm = { "VIRADA_MES", "Aplicar virada de mes e descontar debitos em X" };
+            executar_requisicao_unica(ip, porta, &vm, 0);
+        } else if (opcao == 9) {
             qtd = 0;
-            Requisicao r = {"RESET", "Reset do Estado ES (10 municipios e grafo)"};
-            enviar_unica_requisicao(ip, porta, 0, &r);
-
-        } else if (op == 9) {
-            listar_municipios_es();
-
+            ItemRequisicao rst = { "RESET", "Reiniciar cotas (50) e contadores do ES" };
+            executar_requisicao_unica(ip, porta, &rst, 0);
+        } else if (opcao == 10) {
+            mostrar_municipios();
+        } else if (opcao == 11) {
+            printf("Encerrando cliente da Federacao.\n");
+            break;
         } else {
-            printf("Opcao invalida.\n");
+            printf("[ERRO] Opcao invalida.\n");
         }
     }
 

@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
@@ -13,7 +15,6 @@
 
 #define NUM_MUN 10
 #define COTA_INICIAL 50
-#define INF 1000000000
 
 typedef struct {
     int id;
@@ -24,13 +25,14 @@ typedef struct {
     int consultas_lim;
     int pessoas;
     int extras_intermunicipais;
+    int debito_vacinas_prox_mes;
+    int debito_consultas_prox_mes;
 } MunicipioSHM;
 
 typedef struct {
     sem_t lock;
     int estado_id;
     char estado_nome[32];
-    int grafo[NUM_MUN][NUM_MUN];
     MunicipioSHM municipios[NUM_MUN];
 } EstadoSHM;
 
@@ -46,6 +48,21 @@ static const char *NOMES_ES[NUM_MUN] = {
     "Cachoeiro de Itapemirim",
     "Sao Mateus"
 };
+
+static uint64_t hash_paciente_43bits(uint32_t cpf) {
+    uint64_t x = (uint64_t)cpf * 11400714819323198485ULL;
+    x ^= (x >> 33);
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= (x >> 33);
+    return x & ((1ULL << 43) - 1ULL);
+}
+
+static uint64_t montar_id64(uint64_t id43, uint32_t estado5, uint32_t mun16) {
+    uint64_t p_id = (id43 & ((1ULL << 43) - 1ULL)) << 21;
+    uint64_t p_est = ((uint64_t)(estado5 & 0x1FU)) << 16;
+    uint64_t p_mun = (uint64_t)(mun16 & 0xFFFFU);
+    return p_id | p_est | p_mun;
+}
 
 static int enviar_tudo(int sock, const char *buf, size_t len) {
     size_t total = 0;
@@ -72,13 +89,9 @@ static ssize_t receber_linha(int sock, char *buf, size_t max_len) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) {
-            break;
-        }
+        if (n == 0) break;
         buf[total++] = c;
-        if (c == '\n') {
-            break;
-        }
+        if (c == '\n') break;
     }
     buf[total] = '\0';
     return (ssize_t)total;
@@ -105,43 +118,9 @@ static void to_upper(char *s) {
     }
 }
 
-static void adicionar_aresta(int grafo[NUM_MUN][NUM_MUN], int u, int v, int dist) {
-    int i = u - 1;
-    int j = v - 1;
-    if (i >= 0 && i < NUM_MUN && j >= 0 && j < NUM_MUN && i != j) {
-        grafo[i][j] = dist;
-        grafo[j][i] = dist;
-    }
-}
-
-static void inicializar_grafo_es(int grafo[NUM_MUN][NUM_MUN]) {
-    for (int i = 0; i < NUM_MUN; i++) {
-        for (int j = 0; j < NUM_MUN; j++) {
-            grafo[i][j] = (i == j) ? 0 : INF;
-        }
-    }
-
-    adicionar_aresta(grafo, 1, 2, 8);
-    adicionar_aresta(grafo, 1, 3, 22);
-    adicionar_aresta(grafo, 1, 4, 14);
-    adicionar_aresta(grafo, 2, 4, 16);
-    adicionar_aresta(grafo, 2, 5, 48);
-    adicionar_aresta(grafo, 3, 4, 20);
-    adicionar_aresta(grafo, 3, 6, 58);
-    adicionar_aresta(grafo, 4, 8, 115);
-    adicionar_aresta(grafo, 4, 9, 132);
-    adicionar_aresta(grafo, 5, 9, 95);
-    adicionar_aresta(grafo, 6, 7, 72);
-    adicionar_aresta(grafo, 6, 8, 92);
-    adicionar_aresta(grafo, 7, 8, 85);
-    adicionar_aresta(grafo, 7, 10, 112);
-    adicionar_aresta(grafo, 8, 10, 165);
-}
-
 static void inicializar_dados_shm(EstadoSHM *shm, int estado_id) {
     shm->estado_id = estado_id;
     snprintf(shm->estado_nome, sizeof(shm->estado_nome), "Espirito Santo");
-    inicializar_grafo_es(shm->grafo);
 
     for (int i = 0; i < NUM_MUN; i++) {
         shm->municipios[i].id = i + 1;
@@ -152,22 +131,44 @@ static void inicializar_dados_shm(EstadoSHM *shm, int estado_id) {
         shm->municipios[i].consultas_lim = COTA_INICIAL;
         shm->municipios[i].pessoas = 0;
         shm->municipios[i].extras_intermunicipais = 0;
+        shm->municipios[i].debito_vacinas_prox_mes = 0;
+        shm->municipios[i].debito_consultas_prox_mes = 0;
+    }
+}
+
+static void aplicar_virada_mes(EstadoSHM *shm) {
+    for (int i = 0; i < NUM_MUN; i++) {
+        MunicipioSHM *m = &shm->municipios[i];
+        int nova_cota_v = COTA_INICIAL - m->debito_vacinas_prox_mes;
+        int nova_cota_c = COTA_INICIAL - m->debito_consultas_prox_mes;
+
+        m->vacinas_lim = (nova_cota_v > 0) ? nova_cota_v : 0;
+        m->consultas_lim = (nova_cota_c > 0) ? nova_cota_c : 0;
+        m->vacinas = 0;
+        m->consultas = 0;
+        m->pessoas = 0;
+        m->extras_intermunicipais = 0;
+        m->debito_vacinas_prox_mes = 0;
+        m->debito_consultas_prox_mes = 0;
     }
 }
 
 static void imprimir_tabela_estado(const EstadoSHM *shm) {
-    printf("\n+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
-    printf("| ID | Municipio (ES)           | Vacinas   | Consultas | Extras | Situacao              |\n");
-    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    printf("\n+----+--------------------------+-----------+-----------+--------+--------------+-----------------------+\n");
+    printf("| ID | Municipio (ES)           | Vacinas   | Consultas | Extras | Debito ProxM | Situacao              |\n");
+    printf("+----+--------------------------+-----------+-----------+--------+--------------+-----------------------+\n");
 
     for (int i = 0; i < NUM_MUN; i++) {
         const MunicipioSHM *m = &shm->municipios[i];
         char vac_str[16];
         char con_str[16];
+        char deb_str[20];
         const char *status_str = "Disponivel";
 
         snprintf(vac_str, sizeof(vac_str), "%d/%d", m->vacinas, m->vacinas_lim);
         snprintf(con_str, sizeof(con_str), "%d/%d", m->consultas, m->consultas_lim);
+        snprintf(deb_str, sizeof(deb_str), "V:-%d C:-%d",
+                 m->debito_vacinas_prox_mes, m->debito_consultas_prox_mes);
 
         int vac_esg = (m->vacinas >= m->vacinas_lim);
         int con_esg = (m->consultas >= m->consultas_lim);
@@ -179,11 +180,11 @@ static void imprimir_tabela_estado(const EstadoSHM *shm) {
             status_str = "Consulta Esgotada";
         }
 
-        printf("| %2d | %-24s | %-9s | %-9s | %6d | %-21s |\n",
-               m->id, m->nome, vac_str, con_str, m->extras_intermunicipais, status_str);
+        printf("| %2d | %-24s | %-9s | %-9s | %6d | %-12s | %-21s |\n",
+               m->id, m->nome, vac_str, con_str, m->extras_intermunicipais, deb_str, status_str);
     }
 
-    printf("+----+--------------------------+-----------+-----------+--------+-----------------------+\n");
+    printf("+----+--------------------------+-----------+-----------+--------+--------------+-----------------------+\n");
     fflush(stdout);
 }
 
@@ -224,99 +225,56 @@ static EstadoSHM *abrir_shm(int estado_id, int *fd_out, char *nome_out, size_t t
     return shm;
 }
 
-static int buscar_municipio_mais_proximo(const EstadoSHM *shm, int origem_mun,
-                                         const char *tipo, int *dist_out) {
-    int src = origem_mun - 1;
-    int dist[NUM_MUN];
-    int visitado[NUM_MUN];
-
+static int buscar_proximo_municipio_disponivel(const EstadoSHM *shm, int mun_esgotado, const char *tipo) {
     for (int i = 0; i < NUM_MUN; i++) {
-        dist[i] = INF;
-        visitado[i] = 0;
-    }
-    dist[src] = 0;
-
-    for (int passo = 0; passo < NUM_MUN; passo++) {
-        int u = -1;
-        int menor = INF;
-        for (int i = 0; i < NUM_MUN; i++) {
-            if (!visitado[i] && dist[i] < menor) {
-                menor = dist[i];
-                u = i;
-            }
-        }
-        if (u == -1) break;
-        visitado[u] = 1;
-
-        for (int v = 0; v < NUM_MUN; v++) {
-            int peso = shm->grafo[u][v];
-            if (!visitado[v] && peso < INF && dist[u] + peso < dist[v]) {
-                dist[v] = dist[u] + peso;
-            }
-        }
-    }
-
-    int melhor_mun = -1;
-    int melhor_dist = INF;
-
-    for (int i = 0; i < NUM_MUN; i++) {
-        if (i == src || dist[i] >= INF) continue;
         const MunicipioSHM *cand = &shm->municipios[i];
-        int tem_saldo = 0;
-        if (strcmp(tipo, "VACINA") == 0) {
-            tem_saldo = (cand->vacinas < cand->vacinas_lim) ? 1 : 0;
-        } else if (strcmp(tipo, "CONSULTA") == 0) {
-            tem_saldo = (cand->consultas < cand->consultas_lim) ? 1 : 0;
-        }
+        if (cand->id == mun_esgotado) continue;
 
-        if (tem_saldo && dist[i] < melhor_dist) {
-            melhor_dist = dist[i];
-            melhor_mun = cand->id;
+        if (strcmp(tipo, "VACINA") == 0 && cand->vacinas < cand->vacinas_lim) {
+            return cand->id;
+        }
+        if (strcmp(tipo, "CONSULTA") == 0 && cand->consultas < cand->consultas_lim) {
+            return cand->id;
         }
     }
-
-    if (melhor_mun != -1 && dist_out) {
-        *dist_out = melhor_dist;
-    }
-    return melhor_mun;
+    return -1;
 }
 
 static void montar_status(char *out, size_t tam, const EstadoSHM *shm) {
     const MunicipioSHM *m = shm->municipios;
     snprintf(out, tam,
-             "STATUS|ESTADO=%d|UF=ES|M1=%s(V:%d/%d,C:%d/%d)|M2=%s(V:%d/%d,C:%d/%d)|M3=%s(V:%d/%d,C:%d/%d)|M4=%s(V:%d/%d,C:%d/%d)|M5=%s(V:%d/%d,C:%d/%d)|M6=%s(V:%d/%d,C:%d/%d)|M7=%s(V:%d/%d,C:%d/%d)|M8=%s(V:%d/%d,C:%d/%d)|M9=%s(V:%d/%d,C:%d/%d)|M10=%s(V:%d/%d,C:%d/%d)\n",
+             "STATUS|ESTADO=%d|UF=ES|M1=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M2=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M3=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M4=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M5=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M6=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M7=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M8=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M9=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)|M10=%s(V:%d/%d,C:%d/%d,Deb:-%d/-%d)\n",
              shm->estado_id,
-             m[0].nome, m[0].vacinas, m[0].vacinas_lim, m[0].consultas, m[0].consultas_lim,
-             m[1].nome, m[1].vacinas, m[1].vacinas_lim, m[1].consultas, m[1].consultas_lim,
-             m[2].nome, m[2].vacinas, m[2].vacinas_lim, m[2].consultas, m[2].consultas_lim,
-             m[3].nome, m[3].vacinas, m[3].vacinas_lim, m[3].consultas, m[3].consultas_lim,
-             m[4].nome, m[4].vacinas, m[4].vacinas_lim, m[4].consultas, m[4].consultas_lim,
-             m[5].nome, m[5].vacinas, m[5].vacinas_lim, m[5].consultas, m[5].consultas_lim,
-             m[6].nome, m[6].vacinas, m[6].vacinas_lim, m[6].consultas, m[6].consultas_lim,
-             m[7].nome, m[7].vacinas, m[7].vacinas_lim, m[7].consultas, m[7].consultas_lim,
-             m[8].nome, m[8].vacinas, m[8].vacinas_lim, m[8].consultas, m[8].consultas_lim,
-             m[9].nome, m[9].vacinas, m[9].vacinas_lim, m[9].consultas, m[9].consultas_lim);
+             m[0].nome, m[0].vacinas, m[0].vacinas_lim, m[0].consultas, m[0].consultas_lim, m[0].debito_vacinas_prox_mes, m[0].debito_consultas_prox_mes,
+             m[1].nome, m[1].vacinas, m[1].vacinas_lim, m[1].consultas, m[1].consultas_lim, m[1].debito_vacinas_prox_mes, m[1].debito_consultas_prox_mes,
+             m[2].nome, m[2].vacinas, m[2].vacinas_lim, m[2].consultas, m[2].consultas_lim, m[2].debito_vacinas_prox_mes, m[2].debito_consultas_prox_mes,
+             m[3].nome, m[3].vacinas, m[3].vacinas_lim, m[3].consultas, m[3].consultas_lim, m[3].debito_vacinas_prox_mes, m[3].debito_consultas_prox_mes,
+             m[4].nome, m[4].vacinas, m[4].vacinas_lim, m[4].consultas, m[4].consultas_lim, m[4].debito_vacinas_prox_mes, m[4].debito_consultas_prox_mes,
+             m[5].nome, m[5].vacinas, m[5].vacinas_lim, m[5].consultas, m[5].consultas_lim, m[5].debito_vacinas_prox_mes, m[5].debito_consultas_prox_mes,
+             m[6].nome, m[6].vacinas, m[6].vacinas_lim, m[6].consultas, m[6].consultas_lim, m[6].debito_vacinas_prox_mes, m[6].debito_consultas_prox_mes,
+             m[7].nome, m[7].vacinas, m[7].vacinas_lim, m[7].consultas, m[7].consultas_lim, m[7].debito_vacinas_prox_mes, m[7].debito_consultas_prox_mes,
+             m[8].nome, m[8].vacinas, m[8].vacinas_lim, m[8].consultas, m[8].consultas_lim, m[8].debito_vacinas_prox_mes, m[8].debito_consultas_prox_mes,
+             m[9].nome, m[9].vacinas, m[9].vacinas_lim, m[9].consultas, m[9].consultas_lim, m[9].debito_vacinas_prox_mes, m[9].debito_consultas_prox_mes);
 }
 
-static void responder_esgotado_com_grafo(char *resp, size_t tam_resp, const EstadoSHM *shm,
-                                         int mun, const char *tipo) {
+static void responder_esgotado(char *resp, size_t tam_resp, const EstadoSHM *shm,
+                               int mun, const char *tipo, uint64_t id64) {
     const MunicipioSHM *alvo = &shm->municipios[mun - 1];
-    int dist_prox = 0;
-    int prox_mun = buscar_municipio_mais_proximo(shm, mun, tipo, &dist_prox);
+    int prox_mun = buscar_proximo_municipio_disponivel(shm, mun, tipo);
 
     if (prox_mun != -1) {
         const MunicipioSHM *prox = &shm->municipios[prox_mun - 1];
         snprintf(resp, tam_resp,
-                 "ESGOTADO|ESTADO=%d|UF=ES|MUN=%d(%s)|TIPO=%s|VACINAS=%d/%d|CONSULTAS=%d/%d|PROXIMO_MUN=%d(%s)|DIST_KM=%d|MSG=Nao e possivel utilizar %s em %s (%d): servico esgotado. Municipio mais proximo com %s disponivel: %s (%d), distancia %d km\n",
-                 shm->estado_id, mun, alvo->nome, tipo,
+                 "ESGOTADO|ID64=0x%016" PRIX64 "|ESTADO=%d|UF=ES|MUN=%d(%s)|TIPO=%s|VACINAS=%d/%d|CONSULTAS=%d/%d|PROXIMO_MUN=%d(%s)|MSG=Nao e possivel utilizar %s em %s (%d): servico esgotado. Encaminhar para proximo disponivel: %s (%d)\n",
+                 id64, shm->estado_id, mun, alvo->nome, tipo,
                  alvo->vacinas, alvo->vacinas_lim,
                  alvo->consultas, alvo->consultas_lim,
-                 prox_mun, prox->nome, dist_prox,
-                 tipo, alvo->nome, mun, tipo, prox->nome, prox_mun, dist_prox);
+                 prox_mun, prox->nome,
+                 tipo, alvo->nome, mun, prox->nome, prox_mun);
     } else {
         snprintf(resp, tam_resp,
-                 "ESGOTADO|ESTADO=%d|UF=ES|MUN=%d(%s)|TIPO=%s|VACINAS=%d/%d|CONSULTAS=%d/%d|PROXIMO_MUN=NENHUM|MSG=Nao e possivel utilizar %s em %s (%d): servico esgotado e nenhum municipio com saldo encontrado no grafo\n",
-                 shm->estado_id, mun, alvo->nome, tipo,
+                 "ESGOTADO|ID64=0x%016" PRIX64 "|ESTADO=%d|UF=ES|MUN=%d(%s)|TIPO=%s|VACINAS=%d/%d|CONSULTAS=%d/%d|PROXIMO_MUN=NENHUM|MSG=Nao e possivel utilizar %s em %s (%d): servico esgotado em todos os municipios do Estado\n",
+                 id64, shm->estado_id, mun, alvo->nome, tipo,
                  alvo->vacinas, alvo->vacinas_lim,
                  alvo->consultas, alvo->consultas_lim,
                  tipo, alvo->nome, mun);
@@ -352,7 +310,12 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
     } else if (strcmp(cmd, "RESET") == 0) {
         inicializar_dados_shm(shm, estado_id);
         snprintf(resp, tam_resp,
-                 "OK|ESTADO=%d|UF=ES|MSG=Cotas, grafo e contadores dos 10 municipios do Espirito Santo reiniciados\n",
+                 "OK|ESTADO=%d|UF=ES|MSG=Cotas (50) e contadores dos 10 municipios do Espirito Santo reiniciados\n",
+                 estado_id);
+    } else if (strcmp(cmd, "VIRADA_MES") == 0) {
+        aplicar_virada_mes(shm);
+        snprintf(resp, tam_resp,
+                 "OK|ESTADO=%d|UF=ES|MSG=Virada de mes aplicada: debitos intermunicipais descontados das cotas de origem\n",
                  estado_id);
     } else if (strcmp(cmd, "ESGOTAR") == 0) {
         char *p_mun = strtok(NULL, "|");
@@ -385,16 +348,20 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
             }
         }
     } else if (strcmp(cmd, "ATENDER") == 0) {
+        /* Formato: ATENDER|<destino_1..10>|<VACINA|CONSULTA>|<origem_1..10>|<cpf_opcional> */
         char *p_mun = strtok(NULL, "|");
         char *p_tipo = strtok(NULL, "|");
         char *p_orig = strtok(NULL, "|");
+        char *p_cpf = strtok(NULL, "|");
+
         if (!p_mun || !p_tipo) {
             snprintf(resp, tam_resp,
-                     "ERRO|ESTADO=%d|MSG=Uso: ATENDER|<1..10>|<VACINA|CONSULTA>|<mun_origem_1..10>\n",
+                     "ERRO|ESTADO=%d|MSG=Uso: ATENDER|<1..10>|<VACINA|CONSULTA>|<origem_1..10>|<cpf>\n",
                      estado_id);
         } else {
             int mun = atoi(p_mun);
             int origem = p_orig ? atoi(p_orig) : mun;
+            uint32_t cpf = p_cpf ? (uint32_t)strtoul(p_cpf, NULL, 10) : 123456789U;
             char tipo[32];
             snprintf(tipo, sizeof(tipo), "%s", p_tipo);
             to_upper(tipo);
@@ -403,7 +370,11 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
                 snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Municipio de destino ou origem invalido (use 1 a 10)\n", estado_id);
             } else {
                 MunicipioSHM *alvo = &shm->municipios[mun - 1];
+                MunicipioSHM *orig_m = &shm->municipios[origem - 1];
                 int vem_de_outro = (origem != mun) ? 1 : 0;
+
+                uint64_t id43 = hash_paciente_43bits(cpf);
+                uint64_t id64 = montar_id64(id43, (uint32_t)estado_id, (uint32_t)mun);
 
                 if (strcmp(tipo, "VACINA") == 0) {
                     int expandiu = 0;
@@ -413,22 +384,35 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
                             alvo->extras_intermunicipais += 1;
                             expandiu = 1;
                         } else {
-                            responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "VACINA");
+                            responder_esgotado(resp, tam_resp, shm, mun, "VACINA", id64);
                             goto logar_e_liberar;
                         }
                     }
                     alvo->vacinas += 1;
                     alvo->pessoas += 1;
-                    char extra[180] = "";
-                    if (expandiu) {
-                        snprintf(extra, sizeof(extra),
-                                 " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
-                                 alvo->vacinas_lim);
+
+                    char detalhe_bal[220] = "";
+                    if (vem_de_outro) {
+                        orig_m->debito_vacinas_prox_mes += 1;
+                        if (expandiu) {
+                            snprintf(detalhe_bal, sizeof(detalhe_bal),
+                                     " [Cota %s++ para %d | Debito prox. mes em %s: -%d]",
+                                     alvo->nome, alvo->vacinas_lim,
+                                     orig_m->nome, orig_m->debito_vacinas_prox_mes);
+                        } else {
+                            snprintf(detalhe_bal, sizeof(detalhe_bal),
+                                     " [Debito prox. mes em %s: -%d]",
+                                     orig_m->nome, orig_m->debito_vacinas_prox_mes);
+                        }
                     }
+
                     snprintf(resp, tam_resp,
-                             "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=VACINA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Vacina realizada em %s (%d)%s\n",
-                             estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
-                             alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
+                             "OK|ID64=0x%016" PRIX64 "(ID43=%" PRIu64 ",E=%d,M=%d)|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d(%s)|TIPO=VACINA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Vacina realizada em %s (%d)%s\n",
+                             id64, id43, estado_id, mun,
+                             estado_id, mun, alvo->nome, origem, orig_m->nome,
+                             alvo->vacinas, alvo->vacinas_lim,
+                             alvo->consultas, alvo->consultas_lim,
+                             alvo->nome, mun, detalhe_bal);
                 } else if (strcmp(tipo, "CONSULTA") == 0) {
                     int expandiu = 0;
                     if (alvo->consultas >= alvo->consultas_lim) {
@@ -437,22 +421,35 @@ static void processar_comando_e_logar(const char *linha, char *resp, size_t tam_
                             alvo->extras_intermunicipais += 1;
                             expandiu = 1;
                         } else {
-                            responder_esgotado_com_grafo(resp, tam_resp, shm, mun, "CONSULTA");
+                            responder_esgotado(resp, tam_resp, shm, mun, "CONSULTA", id64);
                             goto logar_e_liberar;
                         }
                     }
                     alvo->consultas += 1;
                     alvo->pessoas += 1;
-                    char extra[180] = "";
-                    if (expandiu) {
-                        snprintf(extra, sizeof(extra),
-                                 " (capacidade aumentada dinamicamente para %d por paciente de outro municipio)",
-                                 alvo->consultas_lim);
+
+                    char detalhe_bal[220] = "";
+                    if (vem_de_outro) {
+                        orig_m->debito_consultas_prox_mes += 1;
+                        if (expandiu) {
+                            snprintf(detalhe_bal, sizeof(detalhe_bal),
+                                     " [Cota %s++ para %d | Debito prox. mes em %s: -%d]",
+                                     alvo->nome, alvo->consultas_lim,
+                                     orig_m->nome, orig_m->debito_consultas_prox_mes);
+                        } else {
+                            snprintf(detalhe_bal, sizeof(detalhe_bal),
+                                     " [Debito prox. mes em %s: -%d]",
+                                     orig_m->nome, orig_m->debito_consultas_prox_mes);
+                        }
                     }
+
                     snprintf(resp, tam_resp,
-                             "OK|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d|TIPO=CONSULTA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Consulta realizada em %s (%d)%s\n",
-                             estado_id, mun, alvo->nome, origem, alvo->vacinas, alvo->vacinas_lim,
-                             alvo->consultas, alvo->consultas_lim, alvo->nome, mun, extra);
+                             "OK|ID64=0x%016" PRIX64 "(ID43=%" PRIu64 ",E=%d,M=%d)|ESTADO=%d|UF=ES|MUN=%d(%s)|ORIGEM=%d(%s)|TIPO=CONSULTA|VACINAS=%d/%d|CONSULTAS=%d/%d|MSG=Consulta realizada em %s (%d)%s\n",
+                             id64, id43, estado_id, mun,
+                             estado_id, mun, alvo->nome, origem, orig_m->nome,
+                             alvo->vacinas, alvo->vacinas_lim,
+                             alvo->consultas, alvo->consultas_lim,
+                             alvo->nome, mun, detalhe_bal);
                 } else {
                     snprintf(resp, tam_resp, "ERRO|ESTADO=%d|MSG=Tipo invalido (use VACINA ou CONSULTA)\n", estado_id);
                 }
@@ -540,7 +537,7 @@ int main(int argc, char *argv[]) {
             char buf[512];
             ssize_t n = receber_linha(cli, buf, sizeof(buf));
             if (n > 0) {
-                char resp[2048];
+                char resp[2560];
                 processar_comando_e_logar(buf, resp, sizeof(resp), shm, getpid());
                 enviar_tudo(cli, resp, strlen(resp));
             }
