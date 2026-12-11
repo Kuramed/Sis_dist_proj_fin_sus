@@ -39,15 +39,17 @@ No terminal (dentro da pasta do projeto):
 ```bash
 make
 ```
-```bash
 2. Executar o Servidor do Estado (ES)
 Informe <id_estado> e <porta> (padrão: 1 e 9000):
-```
+
 ```bash
 ./estado_es_socket 1 9000
+
+```
 3. Executar o Menu da Federação (em outro terminal)
 Informe <ip_servidor> e <porta> (padrão: 127.0.0.1 e 9000):
-```
+
 ```bash
 ./federacao_es_menu 127.0.0.1 9000
 
+```
