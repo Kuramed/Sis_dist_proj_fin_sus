@@ -1,5 +1,5 @@
 # Sistema Distribuído de Saúde / SUS — Espírito Santo (`estado_es_socket` & `federacao_es_menu`)
-
+> **Nota:** Ignore o diretório `coisas_antigas`. Ele contém apenas versões anteriores do código e arquivos de teste que não são utilizados na versão final do projeto.
 ## Função do Trabalho
 
 Este projeto implementa um simulador distribuído em **C (POSIX)** para a disciplina de **Sistemas Distribuídos**, modelando o atendimento de saúde (**vacinas** e **consultas**) nos **10 municípios do Espírito Santo** (com cotas iniciais de **50 vacinas** e **50 consultas** por município) e sua interação com a **Federação**.
